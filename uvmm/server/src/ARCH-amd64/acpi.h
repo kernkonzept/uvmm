@@ -262,6 +262,8 @@ protected:
      * necessary adjusted to the tables alignment requirements. Then reserve
      * memory for the ACPI table.
      *
+     * The table is recorded to be referenced from RSDT / XSDT.
+     *
      * \tparam T      Type of the table.
      * \param  table  Table
      * \param  len    Length of memory to reserve for the table.
@@ -269,6 +271,26 @@ protected:
      */
     template<typename T>
     T *start_table(Table table, unsigned len = sizeof(T), unsigned align = 8)
+    {
+      _referenced.push_back(table);
+      return start_unreferenced_table<T>(table, len, align);
+    }
+
+    /**
+     * Register the given ACPI table to start at the current write position, if
+     * necessary adjusted to the tables alignment requirements. Then reserve
+     * memory for the ACPI table.
+     *
+     * The table is not recorded to be referenced from RSDT / XSDT.
+     *
+     * \tparam T      Type of the table.
+     * \param  table  Table
+     * \param  len    Length of memory to reserve for the table.
+     * \param  align  Alignment required by the table.
+     */
+    template<typename T>
+    T *start_unreferenced_table(Table table, unsigned len = sizeof(T),
+                                unsigned align = 8)
     {
       if (_pos % align != 0)
         reserve<void>(align - (_pos % align));
@@ -437,6 +459,12 @@ protected:
     { return _tables[static_cast<unsigned>(table)]; }
 
     /**
+     * Return the tables RSDT / XSDT refers to, in write order.
+     */
+    std::vector<Table> const &referenced_tables() const
+    { return _referenced; }
+
+    /**
      * Convert offset into virtual address.
      */
     l4_addr_t as_addr(unsigned offset) const
@@ -464,6 +492,7 @@ protected:
     unsigned _buf_size;
     unsigned _pos;
     std::array<unsigned, static_cast<unsigned>(Table::Num_values)> _tables;
+    std::vector<Table> _referenced;
     std::vector<Table_ref> _table_refs;
     std::vector<Checksum> _checksums;
   }; // class Writer
@@ -495,14 +524,17 @@ protected:
    */
   static void write_all_tables(Writer &wr, Vdev::Device_lookup *devs)
   {
-    write_rsdt(wr);
-    write_xsdt(wr);
     write_fadt(wr);
     write_madt(wr, devs->cpus()->max_cpuid() + 1, devs->cpus(),
                Madt_int_override_storage::get()->overrides());
     write_mcfg(wr);
     write_facs(wr);
     write_dsdt(wr);
+
+    // write RSDT / XSDT last, because they refer to some of the tables created
+    // above.
+    write_rsdt(wr);
+    write_xsdt(wr);
   }
 
   /**
@@ -531,25 +563,23 @@ private:
    *
    * Table holding pointers to other system description tables as defined in
    * sections 5.2.7 (RSDT) and 5.2.8 (XSDT) of the ACPI 3.0 Specification.
+   *
+   * Must be called after all tables it refers to have been written.
    */
   template <typename TABLE>
   static void write_rsdt_xsdt(Writer &wr)
   {
-    // Tables that RSDT / XSDT refers to.
-    static constexpr std::array<Table, 3> ref_tables = {
-      Table::Madt,
-      Table::Fadt,
-      Table::Mcfg,
-    };
+    // Tables that RSDT / XSDT refers to, recorded by the writer.
+    auto const &ref_tables = wr.referenced_tables();
 
     // RSDT/XSDT table header plus a 32/64-bit word per table pointer.
-    constexpr auto size =
+    auto const size =
       Header_size + ref_tables.size() * sizeof(TABLE::TableOffsetEntry[0]);
 
     constexpr Table table
       = (std::is_same<TABLE, ACPI_TABLE_RSDT>::value)
       ? Table::Rsdt : Table::Xsdt;
-    auto *t = wr.start_table<TABLE>(table, size);
+    auto *t = wr.start_unreferenced_table<TABLE>(table, size);
 
     // The acpi_table_{rsdt/xsdt} struct defines only one entry, but we simply
     // use the extra space allocated in the header. Do not forget to update
@@ -723,7 +753,8 @@ private:
    */
   static void write_facs(Writer &wr)
   {
-    auto *t = wr.start_table<ACPI_TABLE_FACS>(Table::Facs, Facs_size, 64);
+    auto *t = wr.start_unreferenced_table<ACPI_TABLE_FACS>(Table::Facs,
+                                                           Facs_size, 64);
     memcpy(t->Signature, ACPI_SIG_FACS, ACPI_NAMESEG_SIZE);
     t->Length = Facs_size;
     t->Version = 2;
@@ -735,7 +766,7 @@ private:
    */
   static void write_dsdt(Writer &wr)
   {
-    auto *t = wr.start_table<ACPI_TABLE_HEADER>(Table::Dsdt);
+    auto *t = wr.start_unreferenced_table<ACPI_TABLE_HEADER>(Table::Dsdt);
 
     // Collect the highest priority DSDT fragments of ACPI devices.
     for (auto const &d : Acpi_device_hub::get()->devices())
